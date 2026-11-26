@@ -137,13 +137,17 @@ pub async fn cleanup_frag_reuse_index(dataset: &mut Dataset) -> lance_core::Resu
         indices,
         frag_reuse_index_meta,
         frag_reuse_details,
-        chain_frag_bitmap,
+        version_reaches,
     } = FragReuseState::load(dataset, indices, frag_reuse_index_meta).await?;
     let frag_reuse_index_meta = &frag_reuse_index_meta;
 
     let mut retained_versions = Vec::new();
     let mut fragment_bitmaps = RoaringBitmap::new();
-    for version in frag_reuse_details.versions.iter() {
+    for (version, reach) in frag_reuse_details
+        .versions
+        .iter()
+        .zip(version_reaches.iter())
+    {
         // A version whose catch-up check fails for some index is RETAINED, never
         // dropped. The two mistakes are not symmetric: keeping a version an index
         // no longer needs only costs readers a remap that passes already-moved
@@ -153,7 +157,7 @@ pub async fn cleanup_frag_reuse_index(dataset: &mut Dataset) -> lance_core::Resu
         // check errors on a rewrite group the index covers only in part; that
         // index stays pinned until it is rebuilt, which replaces its bitmap.
         let caught_up = indices.iter().all(|idx| {
-            is_index_remap_caught_up(version, idx, &chain_frag_bitmap).unwrap_or_else(|err| {
+            is_index_remap_caught_up(version, idx, reach).unwrap_or_else(|err| {
                 warn!(
                     "Retaining fragment reuse version {}: cannot determine whether index {} ({}) caught up with it: {}",
                     version.dataset_version, idx.name, idx.uuid, err
@@ -227,9 +231,14 @@ pub async fn index_segments_not_caught_up(
         .iter()
         .filter(|idx| idx.name == index_name)
         .filter(|idx| {
-            state.frag_reuse_details.versions.iter().any(|version| {
-                !is_index_remap_caught_up(version, idx, &state.chain_frag_bitmap).unwrap_or(false)
-            })
+            state
+                .frag_reuse_details
+                .versions
+                .iter()
+                .zip(state.version_reaches.iter())
+                .any(|(version, reach)| {
+                    !is_index_remap_caught_up(version, idx, reach).unwrap_or(false)
+                })
         })
         .map(|idx| idx.uuid)
         .collect())
@@ -241,7 +250,8 @@ struct FragReuseState {
     indices: Vec<IndexMetadata>,
     frag_reuse_index_meta: IndexMetadata,
     frag_reuse_details: Arc<FragReuseIndexDetails>,
-    chain_frag_bitmap: RoaringBitmap,
+    /// [`reuse_version_reach`] of each retained version, in the same order.
+    version_reaches: Vec<RoaringBitmap>,
 }
 
 /// The raw manifest indexes and the FRI's entry among them; `None` when the
@@ -285,44 +295,80 @@ impl FragReuseState {
     ) -> lance_core::Result<Self> {
         let frag_reuse_details =
             load_frag_reuse_index_details(dataset, &frag_reuse_index_meta).await?;
-        let chain_frag_bitmap = reuse_chain_frag_bitmap(&frag_reuse_details.versions);
+        let version_reaches = reuse_version_reaches(&frag_reuse_details.versions);
         Ok(Self {
             indices,
             frag_reuse_index_meta,
             frag_reuse_details,
-            chain_frag_bitmap,
+            version_reaches,
         })
     }
 }
 
-/// Every fragment the reuse chain touches (old + new) across all versions. An
-/// index disjoint from this set holds no row address the FRI remaps, so trimming
-/// can never strand it (fragment ids are never reused).
-fn reuse_chain_frag_bitmap(versions: &[FragReuseVersion]) -> RoaringBitmap {
-    let mut bitmap = RoaringBitmap::new();
-    for version in versions {
-        bitmap.extend(version.old_frag_ids().iter().map(|&id| id as u32));
-        bitmap.extend(version.new_frag_ids().iter().map(|&id| id as u32));
+/// Every fragment through which an index can still hold row addresses that
+/// `version` remaps: its old and new fragments, plus every fragment a LATER
+/// retained version rewrote those new fragments into, transitively (group by
+/// group, in dataset_version order).
+///
+/// A deferred-remap commit advances a covering index's bitmap onto each
+/// rewrite's new fragments before its data is remapped, so an index behind
+/// `version` always lists a fragment of this set, however many later
+/// rewrites moved its bitmap on. An index disjoint from it holds no address
+/// `version` remaps (fragment ids are never reused), whatever OTHER versions
+/// it overlaps. Upstream (lance 14.0.2 through main, `reuse_chain_frag_bitmap`)
+/// uses the union of every version's fragments instead, so a segment rebuilt
+/// after an early version reads behind every later version as soon as it
+/// covers that early version's output (knowdb F3).
+fn reuse_version_reach(versions: &[FragReuseVersion], version: &FragReuseVersion) -> RoaringBitmap {
+    let mut reach = RoaringBitmap::from_iter(version.old_frag_ids().iter().map(|&id| id as u32));
+    let mut descendants = version.new_frag_bitmap();
+    let mut later = versions
+        .iter()
+        .filter(|later| later.dataset_version > version.dataset_version)
+        .collect::<Vec<_>>();
+    later.sort_by_key(|later| later.dataset_version);
+    for later_version in later {
+        for group in later_version.groups.iter() {
+            if group
+                .old_frags
+                .iter()
+                .any(|frag| descendants.contains(frag.id as u32))
+            {
+                descendants.extend(group.new_frags.iter().map(|frag| frag.id as u32));
+            }
+        }
     }
-    bitmap
+    reach |= descendants;
+    reach
 }
 
+/// [`reuse_version_reach`] for each of `versions`, in the same order.
+fn reuse_version_reaches(versions: &[FragReuseVersion]) -> Vec<RoaringBitmap> {
+    versions
+        .iter()
+        .map(|version| reuse_version_reach(versions, version))
+        .collect()
+}
+
+/// Whether `index_meta` holds no row address `frag_reuse_version` still has to
+/// remap. `version_reach` is that version's [`reuse_version_reach`].
 fn is_index_remap_caught_up(
     frag_reuse_version: &FragReuseVersion,
     index_meta: &IndexMetadata,
-    chain_frag_bitmap: &RoaringBitmap,
+    version_reach: &RoaringBitmap,
 ) -> lance_core::Result<bool> {
     if is_system_index(index_meta) {
         return Ok(true);
     }
 
-    // Disjoint coverage => caught up regardless of dataset_version, bypassing the
-    // stale-version gate below (see fn docs). The chain includes NEW fragments
-    // deliberately: a deferred-remap commit advances a covering index's bitmap
-    // onto them before its data is remapped, so an old-frag-only check would
-    // clear a still-stale index and trim a version it needs.
+    // Disjoint from this version's reach => caught up regardless of
+    // dataset_version, bypassing the stale-version gate below. The reach
+    // includes NEW fragments (and their later descendants) deliberately: a
+    // deferred-remap commit advances a covering index's bitmap onto them
+    // before its data is remapped, so an old-frag-only check would clear a
+    // still-stale index and trim a version it needs.
     if let Some(index_frag_bitmap) = &index_meta.fragment_bitmap
-        && index_frag_bitmap.is_disjoint(chain_frag_bitmap)
+        && index_frag_bitmap.is_disjoint(version_reach)
     {
         return Ok(true);
     }
@@ -779,7 +825,8 @@ fn is_transition_needed(
 fn compute_tagged_retention(elements: &[TrimElement], indices: &[IndexMetadata]) -> Vec<bool> {
     // The v0 predicate's disjointness rule is scoped to the legacy chain, as
     // in v0: an index touching only tagged-transition fragments holds nothing
-    // a legacy version remaps.
+    // a legacy version remaps. Each legacy version is judged against its own
+    // reach within that chain, as in v0.
     let legacy_versions: Vec<FragReuseVersion> = elements
         .iter()
         .filter_map(|element| match &element.record {
@@ -787,7 +834,6 @@ fn compute_tagged_retention(elements: &[TrimElement], indices: &[IndexMetadata])
             TrimRecord::Transition(_) => None,
         })
         .collect();
-    let chain_frag_bitmap = reuse_chain_frag_bitmap(&legacy_versions);
 
     // Stored segments grouped by logical index name. Every segment's bitmap
     // counts as provenance (pinning); only usable segments' bitmaps count as
@@ -816,9 +862,10 @@ fn compute_tagged_retention(elements: &[TrimElement], indices: &[IndexMetadata])
     for (position, element) in elements.iter().enumerate() {
         match &element.record {
             TrimRecord::LegacyVersion(version) => {
+                let reach = reuse_version_reach(&legacy_versions, version);
                 let check_results = indices
                     .iter()
-                    .map(|idx| is_index_remap_caught_up(version, idx, &chain_frag_bitmap))
+                    .map(|idx| is_index_remap_caught_up(version, idx, &reach))
                     .collect::<Vec<_>>();
                 if check_results
                     .iter()
@@ -1047,7 +1094,7 @@ mod tests {
     fn test_caught_up_uses_fragment_coverage_not_only_version() {
         // A reuse version at dataset_version 10 rewrote fragments [4, 5] -> [6].
         let version = reuse_version(10, &[4, 5], &[6]);
-        let chain = reuse_chain_frag_bitmap(std::slice::from_ref(&version));
+        let chain = reuse_version_reach(std::slice::from_ref(&version), &version);
 
         // Non-covering, stale version: touches none of the rewritten frags, so
         // caught up despite version 5 < 10 (the case the old gate got wrong).
@@ -1077,18 +1124,52 @@ mod tests {
         );
     }
 
-    /// The chain spans every reuse version, not just the one being checked: a
-    /// stale index touching only a *later* version's fragment must still fall to
-    /// the version gate (a per-version chain would wrongly clear it).
+    /// A version's reach follows its output through every LATER rewrite: a
+    /// stale index whose bitmap two deferred commits advanced onto a later
+    /// version's output must still fall to the version gate.
     #[test]
     fn test_caught_up_uses_whole_reuse_chain() {
         let v1 = reuse_version(10, &[4, 5], &[6]); // 4,5 -> 6
         let v2 = reuse_version(11, &[6], &[7]); // 6 -> 7
-        let chain = reuse_chain_frag_bitmap(&[v1.clone(), v2]);
+        let versions = [v1.clone(), v2];
+        let chain = reuse_version_reach(&versions, &v1);
 
-        // Stale index (version 5) covering only v2's new fragment [7]: not
-        // disjoint from the chain, so not caught up on v1.
+        // Stale index (version 5) covering only v2's new fragment [7]: 7
+        // descends from v1's output, so not caught up on v1.
         assert_false!(is_index_remap_caught_up(&v1, &index_covering(5, &[1, 7]), &chain).unwrap());
+    }
+
+    /// knowdb F3: a segment rebuilt after v1 over v1's output is caught up
+    /// with a LATER version v2 that rewrote other fragments only. The
+    /// whole-chain union read it behind v2 (it overlaps v1's output and its
+    /// stamp predates v2), so every deferred compaction re-staled the
+    /// just-rebuilt segment. A segment really holding one of v2's old
+    /// fragments still reads behind v2.
+    #[test]
+    fn test_caught_up_is_judged_per_version() {
+        let v1 = reuse_version(10, &[1, 2], &[3]); // 1,2 -> 3
+        let v2 = reuse_version(20, &[4, 5], &[6]); // 4,5 -> 6, untouched by v1
+        let versions = [v1.clone(), v2.clone()];
+        let reach_v1 = reuse_version_reach(&versions, &v1);
+        let reach_v2 = reuse_version_reach(&versions, &v2);
+        assert_eq!(reach_v1, RoaringBitmap::from_iter([1, 2, 3]));
+        assert_eq!(reach_v2, RoaringBitmap::from_iter([4, 5, 6]));
+
+        // Rebuilt at 15 (after v1, before v2) over v1's output 3 and an
+        // untouched fragment 7: caught up with both versions.
+        let rebuilt = index_covering(15, &[3, 7]);
+        assert_true!(is_index_remap_caught_up(&v1, &rebuilt, &reach_v1).unwrap());
+        assert_true!(is_index_remap_caught_up(&v2, &rebuilt, &reach_v2).unwrap());
+
+        // Rebuilt at 15 over v2's sources 4,5 too: behind v2 only.
+        let behind = index_covering(15, &[3, 4, 5]);
+        assert_true!(is_index_remap_caught_up(&v1, &behind, &reach_v1).unwrap());
+        assert_false!(is_index_remap_caught_up(&v2, &behind, &reach_v2).unwrap());
+
+        // Bitmap advanced onto v2's output by the deferred commit, data not
+        // remapped: still behind v2.
+        let advanced = index_covering(15, &[3, 6]);
+        assert_false!(is_index_remap_caught_up(&v2, &advanced, &reach_v2).unwrap());
     }
 
     /// Whole-fragment removal (every row deleted, no replacement): an index
@@ -1099,7 +1180,7 @@ mod tests {
     fn test_caught_up_handles_fragment_removal() {
         // Reuse version 20 removed fragment [7] outright (no replacement).
         let version = reuse_version(20, &[7], &[]);
-        let chain = reuse_chain_frag_bitmap(std::slice::from_ref(&version));
+        let chain = reuse_version_reach(std::slice::from_ref(&version), &version);
 
         // Index emptied by the deletion (empty bitmap): caught up.
         assert_true!(is_index_remap_caught_up(&version, &index_covering(5, &[]), &chain).unwrap());
@@ -1341,19 +1422,172 @@ mod tests {
         compact_files(&mut dataset, compact, None).await.unwrap();
         let state = read_frag_reuse_state(&dataset).await.unwrap().unwrap();
         assert_eq!(state.frag_reuse_details.versions.len(), 2);
-        // Both are behind version two, neither is behind version one (the
-        // oldest-only check would report nothing). The first segment is listed
-        // too: remapped through version one it now covers version one's output
-        // fragment, which is in the reuse chain, and its stamp predates version
-        // two - the same conservative verdict cleanup uses to retain version two.
-        let mut behind = index_segments_not_caught_up(&dataset, "vec_idx")
+        // C is behind version two, nothing is behind version one (the
+        // oldest-only check would report nothing). The first segment is NOT
+        // listed: remapped through version one it covers version one's output
+        // fragment, but version two touched none of its fragments, so it holds
+        // nothing version two remaps (knowdb F3; the whole-chain predicate
+        // listed it and re-staled it on every deferred compaction).
+        let behind = index_segments_not_caught_up(&dataset, "vec_idx")
             .await
             .unwrap();
-        behind.sort();
-        let mut expected = segments.iter().map(|s| s.uuid).collect::<Vec<_>>();
-        expected.sort();
-        assert_eq!(behind, expected);
-        assert!(behind.contains(&segment_c));
+        assert_eq!(behind, vec![segment_c]);
+    }
+
+    /// knowdb F3: a segment remapped through version one, over fragments the
+    /// second deferred compaction does not touch, is caught up with version
+    /// two. The whole-chain predicate reported it (it covers version one's
+    /// output, which is in the chain, and its stamp predates version two), so
+    /// every deferred compaction re-staled the just-rebuilt segment.
+    #[tokio::test]
+    async fn segments_not_caught_up_ignores_versions_a_segment_shares_no_fragment_with() {
+        use crate::dataset::{WriteMode, WriteParams};
+        use crate::index::vector::VectorIndexParams;
+        use lance_index::optimize::OptimizeOptions;
+        use lance_linalg::distance::MetricType;
+
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let generator = || {
+            lance_datagen::gen_batch()
+                .col(
+                    "vec",
+                    lance_datagen::array::rand_vec::<Float32Type>(Dimension::from(16)),
+                )
+                .col("i", lance_datagen::array::step::<Int32Type>())
+        };
+        let write = |mode, rows| {
+            Some(WriteParams {
+                mode,
+                max_rows_per_file: rows,
+                ..Default::default()
+            })
+        };
+        let compact = CompactionOptions {
+            target_rows_per_fragment: 2_000,
+            defer_index_remap: true,
+            ..Default::default()
+        };
+
+        // Two half-target fragments (version one merges them into one
+        // full-target fragment no later compaction picks) and two full ones.
+        generator()
+            .into_dataset_with_params(
+                uri,
+                FragmentCount::from(2),
+                FragmentRowCount::from(1_000),
+                write(WriteMode::Create, 1_000),
+            )
+            .await
+            .unwrap();
+        let mut dataset = generator()
+            .into_dataset_with_params(
+                uri,
+                FragmentCount::from(2),
+                FragmentRowCount::from(2_000),
+                write(WriteMode::Append, 2_000),
+            )
+            .await
+            .unwrap();
+        dataset
+            .create_index(
+                &["vec"],
+                IndexType::Vector,
+                Some("vec_idx".into()),
+                &VectorIndexParams::ivf_pq(2, 8, 2, MetricType::L2, 2),
+                false,
+            )
+            .await
+            .unwrap();
+
+        // Version one, then remap: segment A now covers version one's output.
+        compact_files(&mut dataset, compact.clone(), None)
+            .await
+            .unwrap();
+        remapping::remap_column_index(&mut dataset, &["vec"], Some("vec_idx".into()))
+            .await
+            .unwrap();
+        assert!(
+            index_segments_not_caught_up(&dataset, "vec_idx")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // Segment C over two new small fragments.
+        let mut dataset = generator()
+            .into_dataset_with_params(
+                uri,
+                FragmentCount::from(2),
+                FragmentRowCount::from(500),
+                write(WriteMode::Append, 500),
+            )
+            .await
+            .unwrap();
+        dataset
+            .optimize_indices(&OptimizeOptions::append())
+            .await
+            .unwrap();
+        let segments = dataset.load_indices_by_name("vec_idx").await.unwrap();
+        assert_eq!(segments.len(), 2);
+        let newest_fragment = dataset.get_fragments().last().unwrap().id() as u32;
+        let (segment_c, segment_a): (Vec<_>, Vec<_>) = segments.iter().partition(|s| {
+            s.fragment_bitmap
+                .as_ref()
+                .unwrap()
+                .contains(newest_fragment)
+        });
+        let segment_c = segment_c[0].clone();
+        let segment_a = segment_a[0].clone();
+
+        // Version two rewrites C's fragments only.
+        compact_files(&mut dataset, compact, None).await.unwrap();
+        let state = read_frag_reuse_state(&dataset).await.unwrap().unwrap();
+        let versions = &state.frag_reuse_details.versions;
+        assert_eq!(versions.len(), 2);
+        let a_bitmap = segment_a.fragment_bitmap.clone().unwrap();
+        let v1_new = versions[0].new_frag_bitmap();
+        assert!(
+            !a_bitmap.is_disjoint(&v1_new),
+            "A covers version one's output"
+        );
+        let v2_touched = RoaringBitmap::from_iter(
+            versions[1]
+                .old_frag_ids()
+                .into_iter()
+                .chain(versions[1].new_frag_ids())
+                .map(|id| id as u32),
+        );
+        assert!(
+            a_bitmap.is_disjoint(&v2_touched),
+            "fixture: version two must not touch A's fragments"
+        );
+
+        // Only C is behind (version two); A shares nothing with it.
+        assert_eq!(
+            index_segments_not_caught_up(&dataset, "vec_idx")
+                .await
+                .unwrap(),
+            vec![segment_c.uuid]
+        );
+
+        // And cleanup keeps version two only for C: remapping C releases both.
+        remapping::remap_column_index(&mut dataset, &["vec"], Some("vec_idx".into()))
+            .await
+            .unwrap();
+        assert!(
+            index_segments_not_caught_up(&dataset, "vec_idx")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        cleanup_frag_reuse_index(&mut dataset).await.unwrap();
+        assert!(
+            read_frag_reuse_state(&dataset)
+                .await
+                .unwrap()
+                .is_none_or(|s| s.frag_reuse_details.versions.is_empty())
+        );
     }
 
     #[tokio::test]
@@ -1411,7 +1645,10 @@ mod tests {
             is_index_remap_caught_up(
                 &frag_reuse_details.versions[0],
                 scalar_index,
-                &reuse_chain_frag_bitmap(&frag_reuse_details.versions),
+                &reuse_version_reach(
+                    &frag_reuse_details.versions,
+                    &frag_reuse_details.versions[0]
+                ),
             )
             .unwrap()
         );
@@ -1426,7 +1663,10 @@ mod tests {
             is_index_remap_caught_up(
                 &frag_reuse_details.versions[0],
                 scalar_index,
-                &reuse_chain_frag_bitmap(&frag_reuse_details.versions),
+                &reuse_version_reach(
+                    &frag_reuse_details.versions,
+                    &frag_reuse_details.versions[0]
+                ),
             )
             .unwrap()
         );
@@ -1575,7 +1815,7 @@ mod tests {
             fragment_bitmap: Some(RoaringBitmap::from_iter([group.old_frags[0].id as u32])),
             ..real_index
         };
-        let chain = reuse_chain_frag_bitmap(&details.versions);
+        let chain = reuse_version_reach(&details.versions, &details.versions[0]);
         assert!(
             matches!(
                 is_index_remap_caught_up(&details.versions[0], &straddle, &chain),
@@ -1730,7 +1970,10 @@ mod tests {
                 is_index_remap_caught_up(
                     &frag_reuse_details.versions[0],
                     index,
-                    &reuse_chain_frag_bitmap(&frag_reuse_details.versions),
+                    &reuse_version_reach(
+                        &frag_reuse_details.versions,
+                        &frag_reuse_details.versions[0]
+                    ),
                 )
                 .unwrap(),
                 "index {col}_idx was not caught up after remap"
