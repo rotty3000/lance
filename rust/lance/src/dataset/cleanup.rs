@@ -422,12 +422,34 @@ const DEFAULT_EXPLANATION_MAX_CANDIDATE_FILES: usize = 1_000;
 /// - A manifest with managed blobs is never cached: its blob descriptors are
 ///   scanned on every run, as without a cache.
 ///
-/// `max_refs` bounds the summed per-entry reference count (paths are shared
-/// between entries). An entry that does not fit is not cached, so the next run
-/// reads that manifest again; a run never works from a partial set.
+/// Why path + size + generation token identifies the bytes, per backend:
+/// - GCS: the e_tag changes with every object generation, so a re-created
+///   object at the same path has a different e_tag.
+/// - S3 and S3-compatible stores (rustfs, MinIO): the e_tag is the content
+///   MD5 (or, for a multipart upload, the MD5 of the part MD5s plus the part
+///   count), so the same key implies the same bytes.
+/// - Local file system: the e_tag is derived from inode, mtime and size; a
+///   re-created file differs. `memory://`: the e_tag is a per-store counter
+///   bumped on every put.
+/// - A commit handler's record identity names one committed record.
+///
+/// A backend whose listing yields neither an e_tag nor an identity (or no
+/// size) is never cached (`ManifestRefKey::of`; test
+/// `a_listing_without_a_generation_token_is_not_cacheable`).
+///
+/// Memory: `max_bytes` bounds an estimate of the cache's heap and inline
+/// bytes: every entry's key (path, e_tag and identity text), its record
+/// (the pointer vectors, transaction path, index uuids and fragment-reuse
+/// entries with their bitmaps), and each distinct data or deletion path once
+/// (paths are shared between entries), each with its headers, hash-table
+/// slot and a per-allocation allowance. An entry that does not fit is not
+/// cached, so the next run reads that manifest again; a run never works from
+/// a partial set. A run also buffers what it read for the cache only up to
+/// `max_bytes` (same estimate, paths not yet shared), so a cleanup holds at
+/// most about `2 * max_bytes` for the cache at its peak.
 #[derive(Debug)]
 pub struct ManifestRefCache {
-    max_refs: usize,
+    max_bytes: usize,
     state: Mutex<ManifestRefCacheState>,
 }
 
@@ -436,10 +458,14 @@ pub struct ManifestRefCache {
 pub struct ManifestRefCacheStats {
     /// Manifests currently cached.
     pub entries: usize,
-    /// Summed reference count of the cached manifests (bounded by `max_refs`).
-    pub total_refs: usize,
+    /// Estimated bytes of the cached entries and their shared paths
+    /// (bounded by `max_bytes`).
+    pub bytes: usize,
     /// Distinct paths the cached manifests share.
     pub distinct_paths: usize,
+    /// The largest estimated bytes one run buffered for the cache (bounded by
+    /// `max_bytes`), over the cache's lifetime.
+    pub peak_run_bytes: usize,
     /// Listed manifests served from the cache, over the cache's lifetime.
     pub hits: u64,
     /// Listed manifests that had to be read, over the cache's lifetime.
@@ -452,9 +478,75 @@ struct ManifestRefCacheState {
     scope: Option<String>,
     entries: HashMap<ManifestRefKey, Arc<ManifestRefs>>,
     interned: HashSet<Arc<Path>>,
-    total_refs: usize,
+    bytes: usize,
+    peak_run_bytes: usize,
     hits: u64,
     misses: u64,
+}
+
+impl ManifestRefCacheState {
+    /// Forget every entry (counters stay).
+    fn reset(&mut self) {
+        self.entries.clear();
+        self.interned.clear();
+        self.bytes = 0;
+    }
+}
+
+/// Allowance per heap allocation (allocator header and size-class rounding).
+const ALLOC_BYTES: usize = 16;
+
+/// A string's heap text plus its allocation allowance (0 when empty).
+fn heap_str_bytes(text: &str) -> usize {
+    if text.is_empty() {
+        0
+    } else {
+        text.len() + ALLOC_BYTES
+    }
+}
+
+/// A distinct path held once in the interning set: its `Arc` allocation
+/// (two counters and the `Path`), its text, and its hash-set slot.
+fn interned_path_bytes(path: &Path) -> usize {
+    2 * size_of::<usize>()
+        + size_of::<Path>()
+        + ALLOC_BYTES
+        + heap_str_bytes(path.as_ref())
+        + size_of::<Arc<Path>>()
+        + 1
+}
+
+/// One fragment-reuse entry's heap bytes beyond its inline struct.
+fn index_metadata_heap_bytes(index: &IndexMetadata) -> usize {
+    let vec_bytes = |len: usize, item: usize| {
+        if len == 0 {
+            0
+        } else {
+            len * item + ALLOC_BYTES
+        }
+    };
+    vec_bytes(index.fields.len(), size_of::<i32>())
+        + vec_bytes(index.covering_fields.len(), size_of::<i32>())
+        + heap_str_bytes(&index.name)
+        + index
+            .fragment_bitmap
+            .as_ref()
+            .map_or(0, |bitmap| bitmap.serialized_size() + ALLOC_BYTES)
+        + index.index_details.as_ref().map_or(0, |details| {
+            2 * size_of::<usize>()
+                + size_of::<prost_types::Any>()
+                + ALLOC_BYTES
+                + heap_str_bytes(&details.type_url)
+                + details.value.len()
+                + ALLOC_BYTES
+        })
+        + index.files.as_ref().map_or(0, |files| {
+            vec_bytes(files.len(), size_of::<lance_table::format::IndexFile>())
+                + files
+                    .iter()
+                    .map(|file| heap_str_bytes(&file.path))
+                    .sum::<usize>()
+        })
 }
 
 /// One manifest object as a listing observed it.
@@ -495,21 +587,87 @@ struct ManifestRefs {
     frag_reuse_entries: Vec<IndexMetadata>,
 }
 
+impl ManifestRefKey {
+    /// The key's bytes as a map key: inline struct, path / e_tag / identity
+    /// text, and the map slot's value pointer and control byte.
+    fn bytes(&self) -> usize {
+        size_of::<Self>()
+            + heap_str_bytes(self.path.as_ref())
+            + self.e_tag.as_deref().map_or(0, heap_str_bytes)
+            + self.identity.as_deref().map_or(0, heap_str_bytes)
+            + size_of::<Arc<ManifestRefs>>()
+            + 1
+    }
+}
+
 impl ManifestRefs {
-    fn weight(&self) -> usize {
-        1 + self.data_paths.len()
-            + self.delete_paths.len()
-            + usize::from(self.tx_path.is_some())
-            + self.index_uuids.len()
-            + self.frag_reuse_entries.len()
+    /// Estimated bytes of a cached entry (with its key), excluding the
+    /// text of its data and deletion paths, which the cache holds once per
+    /// distinct path ([`interned_path_bytes`]).
+    fn entry_bytes(&self, key: &ManifestRefKey) -> usize {
+        let ptr_vec = |len: usize| {
+            if len == 0 {
+                0
+            } else {
+                len * size_of::<Arc<Path>>() + ALLOC_BYTES
+            }
+        };
+        key.bytes()
+            + 2 * size_of::<usize>()
+            + size_of::<Self>()
+            + ALLOC_BYTES
+            + ptr_vec(self.data_paths.len())
+            + ptr_vec(self.delete_paths.len())
+            + self
+                .tx_path
+                .as_ref()
+                .map_or(0, |path| heap_str_bytes(path.as_ref()))
+            + if self.index_uuids.is_empty() {
+                0
+            } else {
+                self.index_uuids.len() * size_of::<String>() + ALLOC_BYTES
+            }
+            + self
+                .index_uuids
+                .iter()
+                .map(|uuid| heap_str_bytes(uuid))
+                .sum::<usize>()
+            + if self.frag_reuse_entries.is_empty() {
+                0
+            } else {
+                self.frag_reuse_entries.len() * size_of::<IndexMetadata>() + ALLOC_BYTES
+            }
+            + self
+                .frag_reuse_entries
+                .iter()
+                .map(index_metadata_heap_bytes)
+                .sum::<usize>()
+    }
+
+    /// Estimated bytes of a freshly read entry a run buffers: every data and
+    /// deletion path is still its own allocation (nothing is shared yet).
+    fn fresh_bytes(&self, key: &ManifestRefKey) -> usize {
+        self.entry_bytes(key)
+            + self
+                .data_paths
+                .iter()
+                .chain(self.delete_paths.iter())
+                .map(|path| {
+                    2 * size_of::<usize>()
+                        + size_of::<Path>()
+                        + ALLOC_BYTES
+                        + heap_str_bytes(path.as_ref().as_ref())
+                })
+                .sum::<usize>()
     }
 }
 
 impl ManifestRefCache {
-    /// A cache holding at most `max_refs` summed references. `0` caches nothing.
-    pub fn new(max_refs: usize) -> Self {
+    /// A cache holding at most `max_bytes` estimated bytes (see
+    /// [`ManifestRefCache`]). `0` caches nothing.
+    pub fn new(max_bytes: usize) -> Self {
         Self {
-            max_refs,
+            max_bytes,
             state: Mutex::new(ManifestRefCacheState::default()),
         }
     }
@@ -518,8 +676,9 @@ impl ManifestRefCache {
         let state = self.lock();
         ManifestRefCacheStats {
             entries: state.entries.len(),
-            total_refs: state.total_refs,
+            bytes: state.bytes,
             distinct_paths: state.interned.len(),
+            peak_run_bytes: state.peak_run_bytes,
             hits: state.hits,
             misses: state.misses,
         }
@@ -527,10 +686,7 @@ impl ManifestRefCache {
 
     /// Forget every entry (the next run reads every manifest).
     pub fn clear(&self) {
-        let mut state = self.lock();
-        state.entries.clear();
-        state.interned.clear();
-        state.total_refs = 0;
+        self.lock().reset();
     }
 
     fn lock(&self) -> MutexGuard<'_, ManifestRefCacheState> {
@@ -558,29 +714,50 @@ impl ManifestRefCache {
 
     /// After a run listed `listed` and read `fresh`: drop entries that were
     /// not listed, then cache the fresh ones that fit.
-    fn commit(
-        &self,
-        scope: &str,
-        listed: &HashSet<ManifestRefKey>,
-        mut fresh: Vec<(ManifestRefKey, Arc<ManifestRefs>)>,
-    ) {
+    fn commit(&self, scope: &str, listed: &HashSet<ManifestRefKey>, fresh: FreshRefs) {
+        let FreshRefs {
+            entries: mut fresh,
+            bytes: fresh_bytes,
+        } = fresh;
         let mut state = self.lock();
         let state = &mut *state;
+        state.peak_run_bytes = state.peak_run_bytes.max(fresh_bytes);
         if state.scope.as_deref() != Some(scope) {
+            state.reset();
             state.scope = Some(scope.to_string());
-            state.entries.clear();
-            state.interned.clear();
         }
         state.entries.retain(|key, _| listed.contains(key));
-        state.total_refs = state.entries.values().map(|refs| refs.weight()).sum();
+        // A path no cached entry holds any more is held by the set alone
+        // (or by a run still applying an entry it looked up; dropped next time).
+        state.interned.retain(|path| Arc::strong_count(path) > 1);
+        state.bytes = state
+            .entries
+            .iter()
+            .map(|(key, refs)| refs.entry_bytes(key))
+            .sum::<usize>()
+            + state
+                .interned
+                .iter()
+                .map(|path| interned_path_bytes(path))
+                .sum::<usize>();
         // Newest first: they stay listed the longest.
         fresh.sort_by_key(|(_, refs)| std::cmp::Reverse(refs.version));
         for (key, refs) in fresh {
             if state.entries.contains_key(&key) {
                 continue;
             }
-            let weight = refs.weight();
-            if state.total_refs.saturating_add(weight) > self.max_refs {
+            let mut new_paths: HashSet<&Path> = HashSet::new();
+            for path in refs.data_paths.iter().chain(refs.delete_paths.iter()) {
+                if !state.interned.contains(path.as_ref()) {
+                    new_paths.insert(path.as_ref());
+                }
+            }
+            let added = refs.entry_bytes(&key)
+                + new_paths
+                    .iter()
+                    .map(|path| interned_path_bytes(path))
+                    .sum::<usize>();
+            if state.bytes.saturating_add(added) > self.max_bytes {
                 continue;
             }
             let interned = Arc::new(ManifestRefs {
@@ -592,12 +769,9 @@ impl ManifestRefCache {
                 index_uuids: refs.index_uuids.clone(),
                 frag_reuse_entries: refs.frag_reuse_entries.clone(),
             });
-            state.total_refs += weight;
+            state.bytes = state.bytes.saturating_add(added);
             state.entries.insert(key, interned);
         }
-        // A path no cached entry holds any more is held by the set alone
-        // (or by a run still applying an entry it looked up; dropped next time).
-        state.interned.retain(|path| Arc::strong_count(path) > 1);
     }
 }
 
@@ -620,7 +794,35 @@ struct ManifestRefCacheRun<'c> {
     cache: &'c ManifestRefCache,
     scope: String,
     listed: Mutex<HashSet<ManifestRefKey>>,
-    fresh: Mutex<Vec<(ManifestRefKey, Arc<ManifestRefs>)>>,
+    fresh: Mutex<FreshRefs>,
+}
+
+/// What a run read and buffers for the cache, with its estimated bytes.
+#[derive(Default)]
+struct FreshRefs {
+    entries: Vec<(ManifestRefKey, Arc<ManifestRefs>)>,
+    bytes: usize,
+}
+
+impl ManifestRefCacheRun<'_> {
+    /// Buffer a freshly read entry for the cache while the run's buffer
+    /// stays within the cache's `max_bytes`; past it the entry is not
+    /// buffered (the run still applies it; the next run reads it again).
+    fn buffer(&self, key: ManifestRefKey, refs: Arc<ManifestRefs>) {
+        let bytes = refs.fresh_bytes(&key);
+        let mut fresh = self
+            .fresh
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(total) = fresh.bytes.checked_add(bytes) else {
+            return;
+        };
+        if total > self.cache.max_bytes {
+            return;
+        }
+        fresh.bytes = total;
+        fresh.entries.push((key, refs));
+    }
 }
 
 /// Builder-style cleanup operation.
@@ -878,7 +1080,7 @@ impl<'a> CleanupTask<'a> {
                     self.dataset.object_store.store_prefix, self.dataset.base
                 ),
                 listed: Mutex::new(HashSet::new()),
-                fresh: Mutex::new(Vec::new()),
+                fresh: Mutex::new(FreshRefs::default()),
             });
         self.dataset
             .commit_handler
@@ -906,7 +1108,11 @@ impl<'a> CleanupTask<'a> {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             run.cache.commit(&run.scope, &listed, fresh);
         }
-        Ok(inspection.into_inner().unwrap())
+        // A poisoned inspection may be half-updated: fail the run rather
+        // than delete from it.
+        inspection
+            .into_inner()
+            .map_err(|_| Error::internal("cleanup inspection lock poisoned".to_string()))
     }
 
     async fn inspect_managed_blobs(
@@ -1071,10 +1277,7 @@ impl<'a> CleanupTask<'a> {
             self.inspect_managed_blobs(&snapshot, in_working_set, inspection)
                 .await?;
         } else if let (Some(run), Some(key)) = (cache_run, cache_key) {
-            run.fresh
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .push((key, refs.clone()));
+            run.buffer(key, refs.clone());
         }
         let mut inspection = inspection.lock().expect("cleanup inspection lock");
         self.record_manifest(&location, &refs, tagged_versions, &mut inspection)
@@ -8257,8 +8460,8 @@ mod tests {
         use crate::dataset::optimize::{CompactionOptions, compact_files};
         use std::collections::BTreeSet;
 
-        fn new_cache(max_refs: usize) -> Arc<ManifestRefCache> {
-            Arc::new(ManifestRefCache::new(max_refs))
+        fn new_cache(max_bytes: usize) -> Arc<ManifestRefCache> {
+            Arc::new(ManifestRefCache::new(max_bytes))
         }
 
         fn set_day(days: i64) {
@@ -8741,12 +8944,12 @@ mod tests {
 
             let full = new_cache(usize::MAX);
             cached_execute(&fixture, keep_all(), &full, &reads).await?;
-            let small = new_cache(full.stats().total_refs - 1);
+            let small = new_cache(full.stats().bytes - 1);
             let cold = cached_execute(&fixture, keep_all(), &small, &reads).await?;
             assert_eq!(distinct(&cold).len(), 4);
             let held = small.stats().entries;
             assert!((1..4).contains(&held), "held {held}");
-            assert!(small.stats().total_refs < full.stats().total_refs);
+            assert!(small.stats().bytes < full.stats().bytes);
             let warm = cached_execute(&fixture, keep_all(), &small, &reads).await?;
             assert_eq!(distinct(&warm).len(), 4 - held);
 
@@ -8802,6 +9005,116 @@ mod tests {
             );
             assert_eq!(assert_versions_readable(&fixture).await?, 2);
             assert_eq!(fixture.count_rows().await?, 3 * 512);
+            Ok(())
+        }
+
+        /// Synthetic entries: `manifests` manifests of `paths` distinct
+        /// `len`-character data paths each.
+        fn distinct_path_entries(
+            manifests: usize,
+            paths: usize,
+            len: usize,
+        ) -> Vec<(ManifestRefKey, Arc<ManifestRefs>)> {
+            (0..manifests)
+                .map(|m| {
+                    let key = ManifestRefKey {
+                        path: Path::from(format!("_versions/{m}.manifest")),
+                        size: 100,
+                        e_tag: Some(format!("etag-{m}")),
+                        identity: None,
+                    };
+                    let data_paths = (0..paths)
+                        .map(|p| {
+                            let name = format!("data/{m:04}-{p:06}-");
+                            let pad = "x".repeat(len.saturating_sub(name.len()));
+                            Arc::new(Path::from(format!("{name}{pad}")))
+                        })
+                        .collect();
+                    let refs = ManifestRefs {
+                        version: m as u64 + 1,
+                        timestamp: DateTime::<Utc>::MIN_UTC,
+                        data_paths,
+                        delete_paths: Vec::new(),
+                        tx_path: Some(Path::from(format!("_transactions/{m}.txn"))),
+                        index_uuids: vec![uuid::Uuid::new_v4().to_string()],
+                        frag_reuse_entries: Vec::new(),
+                    };
+                    (key, Arc::new(refs))
+                })
+                .collect()
+        }
+
+        /// PERF-F-1 / INT-F-2: the cap is on bytes, path text included. Ten
+        /// manifests of 100 distinct 200-character paths are ~200 KB of path
+        /// text alone; a 100 KB cache holds some of them and stays under
+        /// 100 KB, and its byte count is at least the text it holds.
+        #[test]
+        fn a_cache_of_distinct_long_paths_stays_under_its_byte_cap() {
+            let cap = 100_000;
+            let cache = ManifestRefCache::new(cap);
+            let entries = distinct_path_entries(10, 100, 200);
+            let listed: HashSet<ManifestRefKey> =
+                entries.iter().map(|(key, _)| key.clone()).collect();
+            let bytes = entries
+                .iter()
+                .map(|(key, refs)| refs.fresh_bytes(key))
+                .sum();
+            cache.commit("scope", &listed, FreshRefs { entries, bytes });
+            let stats = cache.stats();
+            assert!(stats.bytes <= cap, "{stats:?}");
+            assert!((1..10).contains(&stats.entries), "{stats:?}");
+            assert_eq!(stats.distinct_paths, stats.entries * 100);
+            assert!(
+                stats.bytes >= stats.entries * 100 * 200,
+                "the estimate counts the path text: {stats:?}"
+            );
+        }
+
+        /// PERF-F-2 / SEC-F-1: a run over a table bigger than the cache
+        /// buffers at most the cache's bytes for it (the old run buffered
+        /// every manifest it read), and still deletes exactly the uncached
+        /// set. A zero cache buffers nothing.
+        #[tokio::test]
+        async fn a_run_buffers_at_most_the_cache_bytes() -> Result<()> {
+            set_day(0);
+            let fixture = MockDatasetFixture::try_new()?;
+            fixture.create_some_data().await?;
+            for day in 1..6 {
+                set_day(day);
+                fixture.append_some_data().await?;
+            }
+            let reads = record_manifest_reads(&fixture);
+            let keep_all = || older_than_hours(24 * 30);
+
+            let full = new_cache(usize::MAX);
+            cached_execute(&fixture, keep_all(), &full, &reads).await?;
+            let everything = full.stats().peak_run_bytes;
+            assert!(everything > 0);
+
+            let cap = everything / 2;
+            let half = new_cache(cap);
+            let cold = cached_execute(&fixture, keep_all(), &half, &reads).await?;
+            assert_eq!(distinct(&cold).len(), 6);
+            let stats = half.stats();
+            assert!(stats.peak_run_bytes <= cap, "{stats:?} cap {cap}");
+            assert!(stats.peak_run_bytes > 0, "{stats:?}");
+            assert!(stats.bytes <= cap, "{stats:?} cap {cap}");
+
+            let zero = new_cache(0);
+            cached_execute(&fixture, keep_all(), &zero, &reads).await?;
+            assert_eq!(zero.stats().peak_run_bytes, 0);
+
+            set_day(6);
+            let db = fixture.open().await?;
+            let removed = assert_cached_deletes_what_uncached_deletes(
+                &fixture,
+                &db,
+                older_than_hours(60),
+                &half,
+            )
+            .await?;
+            assert!(!removed.is_empty());
+            assert_versions_readable(&fixture).await?;
             Ok(())
         }
     }
