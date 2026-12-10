@@ -21,6 +21,7 @@ use lance_core::utils::parse::str_is_truthy;
 use lance_core::{Error, Result};
 
 use crate::object_store::ObjectStore;
+use crate::spawn_context::{self, SpawnContext};
 use crate::traits::Reader;
 use crate::utils::CachedFileSize;
 
@@ -459,6 +460,9 @@ struct IoTask {
     when_done: Box<dyn FnOnce(Result<Bytes>, bool) + Send>,
     priority: u128,
     bypass_backpressure: bool,
+    // The submitter's context, from the `spawn_context` hook; `None` when no
+    // hook is registered or the submitter had none.
+    context: Option<Arc<dyn SpawnContext>>,
 }
 
 fn validate_read_length(
@@ -562,9 +566,16 @@ async fn run_io_loop(tasks: Arc<IoQueue>) {
     loop {
         let next_task = tasks.pop().await;
         match next_task {
-            Some(task) => {
-                tokio::spawn(task.run());
-            }
+            Some(mut task) => match task.context.take() {
+                None => {
+                    tokio::spawn(task.run());
+                }
+                // The submitter's context (`spawn_context`), captured on its
+                // task: this loop is shared by every caller of the scheduler.
+                Some(ctx) => {
+                    tokio::spawn(spawn_context::in_context(ctx, task.run()));
+                }
+            },
             None => {
                 // The sender has been dropped, we are done
                 return;
@@ -1000,6 +1011,9 @@ impl ScanScheduler {
         bypass_backpressure: bool,
     ) {
         let num_iops = request.len() as u32;
+        // Captured here, on the submitting task, once per request; every read
+        // of the request shares it. No hook: a `OnceLock::get`, no allocation.
+        let context = spawn_context::capture();
 
         let when_all_io_done = move |bytes_and_permits| {
             // We don't care if the receiver has given up so discard the result
@@ -1024,6 +1038,7 @@ impl ScanScheduler {
                 to_read: iop,
                 priority,
                 bypass_backpressure,
+                context: context.clone(),
                 // An unadmitted (cancelled) task returns no slot and no bytes;
                 // see `IoTask::cancel`.
                 when_done: Box::new(move |data, was_admitted| {
@@ -1441,6 +1456,7 @@ mod tests {
             when_done: Box::new(|_, _| {}),
             priority,
             bypass_backpressure,
+            context: None,
         }
     }
 
@@ -2534,6 +2550,178 @@ mod tests {
         assert_eq!(fut1.await.unwrap()[0].len(), 100);
         assert_eq!(fut2.await.unwrap()[0].len(), 100);
         assert_eq!(fut3.await.unwrap()[0].len(), 100);
+    }
+
+    tokio::task_local! {
+        /// The submitter's context in the spawn-context tests.
+        static SUBMITTER: u32;
+    }
+
+    struct SubmitterContext(u32);
+
+    impl crate::spawn_context::SpawnContext for SubmitterContext {
+        fn enter(&self, f: &mut dyn FnMut()) {
+            SUBMITTER.sync_scope(self.0, f)
+        }
+    }
+
+    fn capture_submitter() -> Option<Arc<dyn crate::spawn_context::SpawnContext>> {
+        SUBMITTER
+            .try_with(|v| {
+                Arc::new(SubmitterContext(*v)) as Arc<dyn crate::spawn_context::SpawnContext>
+            })
+            .ok()
+    }
+
+    /// The hook is process-wide and set once; every test that needs it
+    /// installs the same one. Tests that run without a `SUBMITTER` scope see
+    /// `None` from it, as with no hook.
+    fn install_submitter_hook() {
+        let _ = crate::spawn_context::set_spawn_context_hook(capture_submitter);
+        assert!(crate::spawn_context::is_set());
+    }
+
+    /// The `SUBMITTER` value each read of a [`ContextReader`] ran under.
+    type Seen = Arc<Mutex<Vec<Option<u32>>>>;
+
+    /// A Reader that records the `SUBMITTER` value each read runs under.
+    #[derive(Debug)]
+    struct ContextReader {
+        seen: Seen,
+        path: Path,
+    }
+
+    impl lance_core::deepsize::DeepSizeOf for ContextReader {
+        fn deep_size_of_children(&self, _context: &mut lance_core::deepsize::Context) -> usize {
+            0
+        }
+    }
+
+    impl Reader for ContextReader {
+        fn path(&self) -> &Path {
+            &self.path
+        }
+
+        fn block_size(&self) -> usize {
+            4096
+        }
+
+        fn io_parallelism(&self) -> usize {
+            1
+        }
+
+        fn size(&self) -> futures::future::BoxFuture<'_, object_store::Result<usize>> {
+            Box::pin(async { Ok(1_000_000) })
+        }
+
+        fn get_range(
+            &self,
+            range: Range<usize>,
+        ) -> futures::future::BoxFuture<'static, object_store::Result<Bytes>> {
+            let seen = self.seen.clone();
+            let num_bytes = range.end - range.start;
+            Box::pin(async move {
+                // Yield first so the read is observed after a re-poll too.
+                tokio::task::yield_now().await;
+                seen.lock()
+                    .expect("seen lock")
+                    .push(SUBMITTER.try_with(|v| *v).ok());
+                Ok(Bytes::from(vec![0u8; num_bytes]))
+            })
+        }
+
+        fn get_all(&self) -> futures::future::BoxFuture<'_, object_store::Result<Bytes>> {
+            Box::pin(async { Ok(Bytes::from(vec![0u8; 1_000_000])) })
+        }
+    }
+
+    fn context_reader() -> (Arc<dyn Reader>, Seen) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let reader: Arc<dyn Reader> = Arc::new(ContextReader {
+            seen: seen.clone(),
+            path: Path::from("ctx"),
+        });
+        (reader, seen)
+    }
+
+    fn standard_scheduler() -> Arc<ScanScheduler> {
+        let config = SchedulerConfig {
+            use_lite_scheduler: Some(false),
+            ..SchedulerConfig::default_for_testing()
+        };
+        let scheduler = ScanScheduler::new(Arc::new(ObjectStore::memory()), config);
+        assert!(!scheduler.uses_lite_scheduler());
+        scheduler
+    }
+
+    /// The standard scheduler spawns every read; with the hook registered the
+    /// read runs inside the context captured on the submitting task.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_spawned_read_carries_the_submitters_context() {
+        install_submitter_hook();
+        let scheduler = standard_scheduler();
+        let (reader, seen) = context_reader();
+        // `submit_request` queues its reads when called, so it is called
+        // inside the scope (not built as the scope's future argument).
+        let data = SUBMITTER
+            .scope(7, async {
+                scheduler
+                    .submit_request(reader, vec![0..100, 100..300], 0, false)
+                    .await
+            })
+            .await
+            .expect("read");
+        assert_eq!(data.iter().map(Bytes::len).sum::<usize>(), 300);
+        assert_eq!(*seen.lock().expect("seen lock"), vec![Some(7), Some(7)]);
+    }
+
+    /// A submitter with no context: the hook captures nothing and the read
+    /// runs as it does with no hook.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_read_without_a_submitter_context_is_unchanged() {
+        install_submitter_hook();
+        let scheduler = standard_scheduler();
+        let (reader, seen) = context_reader();
+        let data = scheduler
+            .submit_request(reader, vec![0..100, 100..300], 0, false)
+            .await
+            .expect("read");
+        assert_eq!(data.iter().map(Bytes::len).sum::<usize>(), 300);
+        assert_eq!(*seen.lock().expect("seen lock"), vec![None, None]);
+    }
+
+    /// Two submitters sharing one scheduler (and so one I/O loop) each see
+    /// their own context on every read.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_concurrent_submitters_each_carry_their_own_context() {
+        install_submitter_hook();
+        let scheduler = standard_scheduler();
+        let ranges: Vec<Range<u64>> = (0..16u64).map(|i| i * 100..(i + 1) * 100).collect();
+        let mut handles = Vec::new();
+        let mut seens = Vec::new();
+        for value in [1u32, 2] {
+            let (reader, seen) = context_reader();
+            seens.push((value, seen));
+            let scheduler = scheduler.clone();
+            let ranges = ranges.clone();
+            handles.push(tokio::spawn(SUBMITTER.scope(value, async move {
+                let mut total = 0;
+                for chunk in ranges.chunks(4) {
+                    let data = scheduler
+                        .submit_request(reader.clone(), chunk.to_vec(), 0, false)
+                        .await
+                        .expect("read");
+                    total += data.iter().map(Bytes::len).sum::<usize>();
+                }
+                total
+            })));
+        }
+        for handle in handles {
+            assert_eq!(handle.await.expect("join"), 1600);
+        }
+        for (value, seen) in seens {
+            assert_eq!(*seen.lock().expect("seen lock"), vec![Some(value); 16]);
+        }
     }
 
     #[tokio::test]
