@@ -315,6 +315,7 @@ struct CleanupTask<'a> {
     ignored_manifests: HashSet<Path>,
     track_removed_manifests: bool,
     include_referenced_branches: bool,
+    manifest_ref_cache: Option<Arc<ManifestRefCache>>,
 }
 
 /// The visible descriptor rows and base namespace used by one fragment scan.
@@ -403,6 +404,225 @@ impl CleanupInspection {
 const UNVERIFIED_THRESHOLD_DAYS: i64 = 7;
 const DEFAULT_EXPLANATION_MAX_CANDIDATE_FILES: usize = 1_000;
 
+/// A caller-held cache of what each manifest contributes to cleanup's
+/// reference sets, so repeated cleanups of one dataset read only the
+/// manifests an earlier run has not (pass it with
+/// [`CleanupOperation::with_manifest_ref_cache`]).
+///
+/// The cached set is exactly the uncached one:
+/// - A manifest file is immutable, and an entry is keyed by the listed
+///   object's path, size and generation token (its e_tag, or the commit
+///   handler's record identity). A rewritten or re-created file is a miss.
+///   A listing without a size or a generation token is never cached.
+/// - An entry holds only what the file itself says: its version, timestamp,
+///   data, deletion and transaction paths, index uuids and fragment-reuse
+///   entries. Whether a version is in the working set (latest, policy, tags)
+///   is decided again for every listed version on every run.
+/// - Entries for versions the run did not list are dropped.
+/// - A manifest with managed blobs is never cached: its blob descriptors are
+///   scanned on every run, as without a cache.
+///
+/// `max_refs` bounds the summed per-entry reference count (paths are shared
+/// between entries). An entry that does not fit is not cached, so the next run
+/// reads that manifest again; a run never works from a partial set.
+#[derive(Debug)]
+pub struct ManifestRefCache {
+    max_refs: usize,
+    state: Mutex<ManifestRefCacheState>,
+}
+
+/// Counters of a [`ManifestRefCache`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ManifestRefCacheStats {
+    /// Manifests currently cached.
+    pub entries: usize,
+    /// Summed reference count of the cached manifests (bounded by `max_refs`).
+    pub total_refs: usize,
+    /// Distinct paths the cached manifests share.
+    pub distinct_paths: usize,
+    /// Listed manifests served from the cache, over the cache's lifetime.
+    pub hits: u64,
+    /// Listed manifests that had to be read, over the cache's lifetime.
+    pub misses: u64,
+}
+
+#[derive(Debug, Default)]
+struct ManifestRefCacheState {
+    /// The dataset (`store_prefix` + base) the entries belong to.
+    scope: Option<String>,
+    entries: HashMap<ManifestRefKey, Arc<ManifestRefs>>,
+    interned: HashSet<Arc<Path>>,
+    total_refs: usize,
+    hits: u64,
+    misses: u64,
+}
+
+/// One manifest object as a listing observed it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ManifestRefKey {
+    path: Path,
+    size: u64,
+    e_tag: Option<String>,
+    identity: Option<String>,
+}
+
+impl ManifestRefKey {
+    /// `None` when the listing cannot tell this file apart from a rewrite.
+    fn of(location: &ManifestLocation) -> Option<Self> {
+        let size = location.size?;
+        if location.e_tag.is_none() && location.identity.is_none() {
+            return None;
+        }
+        Some(Self {
+            path: location.path.clone(),
+            size,
+            e_tag: location.e_tag.clone(),
+            identity: location.identity.clone(),
+        })
+    }
+}
+
+/// What one manifest contributes to a cleanup's reference sets.
+#[derive(Debug)]
+struct ManifestRefs {
+    version: u64,
+    timestamp: DateTime<Utc>,
+    data_paths: Vec<Arc<Path>>,
+    delete_paths: Vec<Arc<Path>>,
+    tx_path: Option<Path>,
+    index_uuids: Vec<String>,
+    /// Fragment-reuse-index entries with `index_version != 0`.
+    frag_reuse_entries: Vec<IndexMetadata>,
+}
+
+impl ManifestRefs {
+    fn weight(&self) -> usize {
+        1 + self.data_paths.len()
+            + self.delete_paths.len()
+            + usize::from(self.tx_path.is_some())
+            + self.index_uuids.len()
+            + self.frag_reuse_entries.len()
+    }
+}
+
+impl ManifestRefCache {
+    /// A cache holding at most `max_refs` summed references. `0` caches nothing.
+    pub fn new(max_refs: usize) -> Self {
+        Self {
+            max_refs,
+            state: Mutex::new(ManifestRefCacheState::default()),
+        }
+    }
+
+    pub fn stats(&self) -> ManifestRefCacheStats {
+        let state = self.lock();
+        ManifestRefCacheStats {
+            entries: state.entries.len(),
+            total_refs: state.total_refs,
+            distinct_paths: state.interned.len(),
+            hits: state.hits,
+            misses: state.misses,
+        }
+    }
+
+    /// Forget every entry (the next run reads every manifest).
+    pub fn clear(&self) {
+        let mut state = self.lock();
+        state.entries.clear();
+        state.interned.clear();
+        state.total_refs = 0;
+    }
+
+    fn lock(&self) -> MutexGuard<'_, ManifestRefCacheState> {
+        // The state stays consistent under a panic (every update completes
+        // before the guard drops), so a poisoned lock is still usable.
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn lookup(&self, scope: &str, key: &ManifestRefKey) -> Option<Arc<ManifestRefs>> {
+        let mut state = self.lock();
+        let found = if state.scope.as_deref() == Some(scope) {
+            state.entries.get(key).cloned()
+        } else {
+            None
+        };
+        if found.is_some() {
+            state.hits += 1;
+        } else {
+            state.misses += 1;
+        }
+        found
+    }
+
+    /// After a run listed `listed` and read `fresh`: drop entries that were
+    /// not listed, then cache the fresh ones that fit.
+    fn commit(
+        &self,
+        scope: &str,
+        listed: &HashSet<ManifestRefKey>,
+        mut fresh: Vec<(ManifestRefKey, Arc<ManifestRefs>)>,
+    ) {
+        let mut state = self.lock();
+        let state = &mut *state;
+        if state.scope.as_deref() != Some(scope) {
+            state.scope = Some(scope.to_string());
+            state.entries.clear();
+            state.interned.clear();
+        }
+        state.entries.retain(|key, _| listed.contains(key));
+        state.total_refs = state.entries.values().map(|refs| refs.weight()).sum();
+        // Newest first: they stay listed the longest.
+        fresh.sort_by_key(|(_, refs)| std::cmp::Reverse(refs.version));
+        for (key, refs) in fresh {
+            if state.entries.contains_key(&key) {
+                continue;
+            }
+            let weight = refs.weight();
+            if state.total_refs.saturating_add(weight) > self.max_refs {
+                continue;
+            }
+            let interned = Arc::new(ManifestRefs {
+                version: refs.version,
+                timestamp: refs.timestamp,
+                data_paths: intern_paths(&mut state.interned, &refs.data_paths),
+                delete_paths: intern_paths(&mut state.interned, &refs.delete_paths),
+                tx_path: refs.tx_path.clone(),
+                index_uuids: refs.index_uuids.clone(),
+                frag_reuse_entries: refs.frag_reuse_entries.clone(),
+            });
+            state.total_refs += weight;
+            state.entries.insert(key, interned);
+        }
+        // A path no cached entry holds any more is held by the set alone
+        // (or by a run still applying an entry it looked up; dropped next time).
+        state.interned.retain(|path| Arc::strong_count(path) > 1);
+    }
+}
+
+fn intern_paths(interned: &mut HashSet<Arc<Path>>, paths: &[Arc<Path>]) -> Vec<Arc<Path>> {
+    paths
+        .iter()
+        .map(|path| match interned.get(path.as_ref()) {
+            Some(shared) => shared.clone(),
+            None => {
+                let shared = Arc::new(path.as_ref().clone());
+                interned.insert(shared.clone());
+                shared
+            }
+        })
+        .collect()
+}
+
+/// One cleanup run's use of a [`ManifestRefCache`].
+struct ManifestRefCacheRun<'c> {
+    cache: &'c ManifestRefCache,
+    scope: String,
+    listed: Mutex<HashSet<ManifestRefKey>>,
+    fresh: Mutex<Vec<(ManifestRefKey, Arc<ManifestRefs>)>>,
+}
+
 /// Builder-style cleanup operation.
 ///
 /// Call [`Self::explain`] for a read-only explanation of what cleanup would
@@ -414,6 +634,7 @@ pub struct CleanupOperation<'a> {
     max_candidate_files: usize,
     delete_concurrency: Option<usize>,
     delete_rate_limit: Option<u64>,
+    manifest_ref_cache: Option<Arc<ManifestRefCache>>,
 }
 
 impl<'a> CleanupOperation<'a> {
@@ -424,7 +645,17 @@ impl<'a> CleanupOperation<'a> {
             max_candidate_files: DEFAULT_EXPLANATION_MAX_CANDIDATE_FILES,
             delete_concurrency: None,
             delete_rate_limit: None,
+            manifest_ref_cache: None,
         }
+    }
+
+    /// Serve manifests an earlier run of this cache already read from
+    /// `cache` instead of reading them again. Keep one cache per dataset
+    /// across runs. What the run deletes is unchanged; see
+    /// [`ManifestRefCache`]. Cascaded branch cleanups do not use it.
+    pub fn with_manifest_ref_cache(mut self, cache: Arc<ManifestRefCache>) -> Self {
+        self.manifest_ref_cache = Some(cache);
+        self
     }
 
     /// Set the maximum in-flight file deletes shared with all cascaded branches.
@@ -554,6 +785,7 @@ impl<'a> CleanupTask<'a> {
             ignored_manifests,
             track_removed_manifests,
             include_referenced_branches,
+            manifest_ref_cache: operation.manifest_ref_cache.clone(),
         })
     }
 
@@ -636,14 +868,44 @@ impl<'a> CleanupTask<'a> {
         tagged_versions: &HashSet<u64>,
     ) -> Result<CleanupInspection> {
         let inspection = Mutex::new(CleanupInspection::default());
+        let cache_run = self
+            .manifest_ref_cache
+            .as_deref()
+            .map(|cache| ManifestRefCacheRun {
+                cache,
+                scope: format!(
+                    "{}|{}",
+                    self.dataset.object_store.store_prefix, self.dataset.base
+                ),
+                listed: Mutex::new(HashSet::new()),
+                fresh: Mutex::new(Vec::new()),
+            });
         self.dataset
             .commit_handler
             .list_manifest_locations(&self.dataset.base, &self.dataset.object_store, false)
             .try_filter(|location| future::ready(!self.ignored_manifests.contains(&location.path)))
             .try_for_each_concurrent(self.dataset.object_store.io_parallelism(), |location| {
-                self.process_manifest_file(location, &inspection, tagged_versions)
+                self.process_manifest_file(
+                    location,
+                    &inspection,
+                    tagged_versions,
+                    cache_run.as_ref(),
+                )
             })
             .await?;
+        // Only a run that listed and processed every manifest updates the
+        // cache: its listing is complete, so unlisted entries can go.
+        if let Some(run) = cache_run {
+            let listed = run
+                .listed
+                .into_inner()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let fresh = run
+                .fresh
+                .into_inner()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            run.cache.commit(&run.scope, &listed, fresh);
+        }
         Ok(inspection.into_inner().unwrap())
     }
 
@@ -741,7 +1003,23 @@ impl<'a> CleanupTask<'a> {
         location: ManifestLocation,
         inspection: &Mutex<CleanupInspection>,
         tagged_versions: &HashSet<u64>,
+        cache_run: Option<&ManifestRefCacheRun<'_>>,
     ) -> Result<()> {
+        // A manifest file never changes, so what it contributes can come
+        // from the cache; whether it is in the working set is decided below,
+        // on this run's read version, policy and tags, exactly as for a read.
+        let cache_key = cache_run.and_then(|_| ManifestRefKey::of(&location));
+        if let (Some(run), Some(key)) = (cache_run, cache_key.as_ref()) {
+            run.listed
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(key.clone());
+            if let Some(refs) = run.cache.lookup(&run.scope, key) {
+                let mut inspection = inspection.lock().expect("cleanup inspection lock");
+                return self.record_manifest(&location, &refs, tagged_versions, &mut inspection);
+            }
+        }
+
         // TODO: We can't cleanup invalid manifests.  There is no way to distinguish
         // between an invalid manifest and a temporary I/O error.  It's also not safe
         // to ignore a manifest error because if it is a temporary I/O error and we
@@ -781,44 +1059,83 @@ impl<'a> CleanupTask<'a> {
             }
             Err(error) => return Err(error),
         };
-        // Don't delete the latest version, even if it is old. Don't delete tagged versions,
-        // regardless of age. Don't delete manifests if their version is newer than the dataset
-        // version.  These are either in-progress or newly added since we started.
-        let is_latest = self.read_version <= manifest.version;
-        let is_tagged = tagged_versions.contains(&manifest.version);
-        let in_working_set = is_latest || !self.policy.should_clean(&manifest) || is_tagged;
+        let refs = Arc::new(self.manifest_refs(&manifest, &indexes)?);
         if manifest.has_managed_blobs() {
+            // Blob descriptors are scanned on every run; such a manifest is
+            // never cached.
+            let in_working_set = self.working_set_membership(&refs, tagged_versions).0;
             let snapshot = self
                 .dataset
                 .checkout_version((manifest.branch.as_deref(), Some(manifest.version)))
                 .await?;
             self.inspect_managed_blobs(&snapshot, in_working_set, inspection)
                 .await?;
+        } else if let (Some(run), Some(key)) = (cache_run, cache_key) {
+            run.fresh
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push((key, refs.clone()));
         }
-        let mut inspection = inspection.lock().unwrap();
+        let mut inspection = inspection.lock().expect("cleanup inspection lock");
+        self.record_manifest(&location, &refs, tagged_versions, &mut inspection)
+    }
+
+    /// `(in_working_set, is_latest, is_tagged)` for one manifest on this run.
+    ///
+    /// Don't delete the latest version, even if it is old. Don't delete tagged versions,
+    /// regardless of age. Don't delete manifests if their version is newer than the dataset
+    /// version.  These are either in-progress or newly added since we started.
+    fn working_set_membership(
+        &self,
+        refs: &ManifestRefs,
+        tagged_versions: &HashSet<u64>,
+    ) -> (bool, bool, bool) {
+        let is_latest = self.read_version <= refs.version;
+        let is_tagged = tagged_versions.contains(&refs.version);
+        let in_working_set = is_latest
+            || !self
+                .policy
+                .should_clean_version(refs.version, refs.timestamp)
+            || is_tagged;
+        (in_working_set, is_latest, is_tagged)
+    }
+
+    /// Record one manifest (read now, or served from the cache) in the inspection.
+    fn record_manifest(
+        &self,
+        location: &ManifestLocation,
+        refs: &ManifestRefs,
+        tagged_versions: &HashSet<u64>,
+        inspection: &mut MutexGuard<CleanupInspection>,
+    ) -> Result<()> {
+        let (in_working_set, is_latest, is_tagged) =
+            self.working_set_membership(refs, tagged_versions);
 
         // Track tagged old versions in case we want to return a `CleanupError` later.
         // Only track tagged when it is old.
-        if is_tagged && !is_latest && self.policy.should_clean(&manifest) {
-            inspection.tagged_old_versions.insert(manifest.version);
+        if is_tagged
+            && !is_latest
+            && self
+                .policy
+                .should_clean_version(refs.version, refs.timestamp)
+        {
+            inspection.tagged_old_versions.insert(refs.version);
         }
 
-        self.process_manifest(&manifest, &indexes, in_working_set, &mut inspection)?;
-        let commit_ts = manifest.timestamp();
+        Self::process_manifest(refs, in_working_set, inspection);
+        let commit_ts = refs.timestamp;
         if !in_working_set {
             inspection.old_manifests.insert(
                 location.path.clone(),
                 ExpiredManifest {
-                    version: manifest.version,
+                    version: refs.version,
                     // Carried from the listing so the delete phase need not HEAD
                     // every manifest just to report bytes removed.
                     size_bytes: location.size,
                 },
             );
             if let Some(identity) = location.identity.clone() {
-                inspection
-                    .retired_records
-                    .insert(manifest.version, identity);
+                inspection.retired_records.insert(refs.version, identity);
             }
             match inspection.latest_deleted_manifest_time {
                 Some(ts) if commit_ts <= ts => {}
@@ -833,13 +1150,64 @@ impl<'a> CleanupTask<'a> {
         Ok(())
     }
 
-    fn process_manifest(
+    /// What `manifest` contributes to the reference sets, whether or not it
+    /// is in the working set.
+    fn manifest_refs(
         &self,
         manifest: &Manifest,
-        indexes: &Vec<IndexMetadata>,
+        indexes: &[IndexMetadata],
+    ) -> Result<ManifestRefs> {
+        let mut data_paths = Vec::new();
+        let mut delete_paths = Vec::new();
+        for fragment in manifest.fragments.iter() {
+            for file in fragment.referenced_lance_files() {
+                let full_data_path = self.dataset.data_dir().clone().join(file.path.as_str());
+                let relative_data_path = remove_prefix(&full_data_path, &self.dataset.base);
+                data_paths.push(Arc::new(relative_data_path));
+            }
+            let delpath = fragment
+                .deletion_file
+                .as_ref()
+                .map(|delfile| deletion_file_path(&self.dataset.base, fragment.id, delfile));
+            if let Some(delpath) = delpath {
+                let relative_path = remove_prefix(&delpath, &self.dataset.base);
+                delete_paths.push(Arc::new(relative_path));
+            }
+        }
+        let tx_path = match &manifest.transaction_file {
+            Some(relative_tx_path) => {
+                Some(Path::parse(TRANSACTIONS_DIR)?.join(relative_tx_path.as_str()))
+            }
+            None => None,
+        };
+        let index_uuids = indexes.iter().map(|index| index.uuid.to_string()).collect();
+        // Tagged FRI entries are recorded for row-map reference resolution
+        // (their content is decoded later, once per unique entry). A v0 entry
+        // cannot reference row maps, so v0-only datasets record nothing.
+        let frag_reuse_entries = indexes
+            .iter()
+            .filter(|index| {
+                index.name == lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME
+                    && index.index_version != 0
+            })
+            .cloned()
+            .collect();
+        Ok(ManifestRefs {
+            version: manifest.version,
+            timestamp: manifest.timestamp(),
+            data_paths,
+            delete_paths,
+            tx_path,
+            index_uuids,
+            frag_reuse_entries,
+        })
+    }
+
+    fn process_manifest(
+        refs: &ManifestRefs,
         in_working_set: bool,
         inspection: &mut MutexGuard<CleanupInspection>,
-    ) -> Result<()> {
+    ) {
         // If this part of our working set then update referenced_files.  Otherwise, just mark the
         // file as verified.
         let referenced_files = if in_working_set {
@@ -848,52 +1216,31 @@ impl<'a> CleanupTask<'a> {
             &mut inspection.verified_files
         };
 
-        for fragment in manifest.fragments.iter() {
-            for file in fragment.referenced_lance_files() {
-                let full_data_path = self.dataset.data_dir().clone().join(file.path.as_str());
-                let relative_data_path = remove_prefix(&full_data_path, &self.dataset.base);
-                referenced_files.data_paths.insert(relative_data_path);
-            }
-            let delpath = fragment
-                .deletion_file
-                .as_ref()
-                .map(|delfile| deletion_file_path(&self.dataset.base, fragment.id, delfile));
-            if let Some(delpath) = delpath {
-                let relative_path = remove_prefix(&delpath, &self.dataset.base);
-                referenced_files.delete_paths.insert(relative_path);
-            }
+        for path in refs.data_paths.iter() {
+            referenced_files.data_paths.insert(path.as_ref().clone());
         }
-        if let Some(relative_tx_path) = &manifest.transaction_file {
-            referenced_files
-                .tx_paths
-                .insert(Path::parse(TRANSACTIONS_DIR)?.join(relative_tx_path.as_str()));
+        for path in refs.delete_paths.iter() {
+            referenced_files.delete_paths.insert(path.as_ref().clone());
+        }
+        if let Some(tx_path) = &refs.tx_path {
+            referenced_files.tx_paths.insert(tx_path.clone());
+        }
+        for uuid in refs.index_uuids.iter() {
+            referenced_files.index_uuids.insert(uuid.clone());
         }
 
-        for index in indexes {
-            let uuid_str = index.uuid.to_string();
-            referenced_files.index_uuids.insert(uuid_str);
+        for index in refs.frag_reuse_entries.iter() {
+            let entry = inspection
+                .frag_reuse_entries
+                .entry(index.uuid)
+                .or_insert_with(|| (index.clone(), false));
+            entry.1 |= in_working_set;
+            inspection
+                .frag_reuse_entry_versions
+                .entry(refs.version)
+                .or_default()
+                .push(index.uuid);
         }
-
-        // Tagged FRI entries are recorded for row-map reference resolution
-        // (their content is decoded later, once per unique entry). A v0 entry
-        // cannot reference row maps, so v0-only datasets record nothing.
-        for index in indexes {
-            if index.name == lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME
-                && index.index_version != 0
-            {
-                let entry = inspection
-                    .frag_reuse_entries
-                    .entry(index.uuid)
-                    .or_insert_with(|| (index.clone(), false));
-                entry.1 |= in_working_set;
-                inspection
-                    .frag_reuse_entry_versions
-                    .entry(manifest.version)
-                    .or_default()
-                    .push(index.uuid);
-            }
-        }
-        Ok(())
     }
 
     #[instrument(
@@ -2054,15 +2401,21 @@ pub struct CleanupPolicy {
 
 impl CleanupPolicy {
     pub fn should_clean(&self, manifest: &Manifest) -> bool {
+        self.should_clean_version(manifest.version, manifest.timestamp())
+    }
+
+    /// [`Self::should_clean`] for the manifest of `version`, committed at
+    /// `timestamp`: the only manifest fields the policy reads.
+    pub fn should_clean_version(&self, version: u64, timestamp: DateTime<Utc>) -> bool {
         let mut should_clean = true;
         if let Some(before_timestamp) = self.before_timestamp {
-            should_clean &= manifest.timestamp() < before_timestamp;
+            should_clean &= timestamp < before_timestamp;
         }
         if let Some(before_version) = self.before_version {
-            should_clean &= manifest.version < before_version;
+            should_clean &= version < before_version;
         }
         if let Some(versions) = self.versions.as_ref() {
-            should_clean &= versions.contains(&manifest.version);
+            should_clean &= versions.contains(&version);
         }
         should_clean
     }
@@ -3427,6 +3780,7 @@ mod tests {
                 old_manifest,
                 &Mutex::new(CleanupInspection::default()),
                 &HashSet::new(),
+                None,
             )
             .await
             .unwrap();
@@ -7892,6 +8246,563 @@ mod tests {
                 .unwrap();
             assert_eq!(removed.old_versions, 1);
             assert!(fixture.list_fri_map_dirs().await.is_empty());
+        }
+    }
+
+    /// knowdb #1174 A5: the optional manifest reference cache. A cached run
+    /// GETs only manifests the cache has not read, and deletes exactly what
+    /// an uncached run on the same state deletes.
+    mod manifest_ref_cache {
+        use super::*;
+        use crate::dataset::optimize::{CompactionOptions, compact_files};
+        use std::collections::BTreeSet;
+
+        fn new_cache(max_refs: usize) -> Arc<ManifestRefCache> {
+            Arc::new(ManifestRefCache::new(max_refs))
+        }
+
+        fn set_day(days: i64) {
+            MockClock::set_system_time(
+                TimeDelta::try_hours(days * 24)
+                    .and_then(|delta| delta.to_std().ok())
+                    .expect("a non-negative day"),
+            );
+        }
+
+        fn set_hours(hours: i64) {
+            MockClock::set_system_time(
+                TimeDelta::try_hours(hours)
+                    .and_then(|delta| delta.to_std().ok())
+                    .expect("a non-negative hour"),
+            );
+        }
+
+        /// Versions committed more than `hours` ago are old.
+        fn older_than_hours(hours: i64) -> CleanupPolicy {
+            CleanupPolicyBuilder::default()
+                .before_timestamp(utc_now() - TimeDelta::hours(hours))
+                .error_if_tagged_old_versions(false)
+                .build()
+        }
+
+        /// Records every request (`get_opts`, which also serves HEAD, and
+        /// `get_ranges`) on a manifest object.
+        fn record_manifest_reads(fixture: &MockDatasetFixture) -> Arc<Mutex<Vec<String>>> {
+            let reads = Arc::new(Mutex::new(Vec::new()));
+            let sink = reads.clone();
+            fixture
+                .mock_store
+                .policy
+                .lock()
+                .expect("policy lock")
+                .set_before_policy(
+                    "record_manifest_reads",
+                    Arc::new(move |op, path| -> Result<()> {
+                        if (op == "get_opts" || op == "get_ranges")
+                            && path.extension() == Some("manifest")
+                        {
+                            sink.lock().expect("reads lock").push(path.to_string());
+                        }
+                        Ok(())
+                    }),
+                );
+            reads
+        }
+
+        fn take_reads(reads: &Mutex<Vec<String>>) -> Vec<String> {
+            std::mem::take(&mut *reads.lock().expect("reads lock"))
+        }
+
+        fn distinct(reads: &[String]) -> BTreeSet<String> {
+            reads.iter().cloned().collect()
+        }
+
+        /// One cached `execute` on a freshly opened handle; returns the
+        /// manifest requests it made.
+        async fn cached_execute(
+            fixture: &MockDatasetFixture,
+            policy: CleanupPolicy,
+            cache: &Arc<ManifestRefCache>,
+            reads: &Mutex<Vec<String>>,
+        ) -> Result<Vec<String>> {
+            let db = fixture.open().await?;
+            take_reads(reads);
+            db.cleanup(policy)
+                .with_manifest_ref_cache(cache.clone())
+                .execute()
+                .await?;
+            Ok(take_reads(reads))
+        }
+
+        async fn list_paths(fixture: &MockDatasetFixture) -> Result<BTreeSet<String>> {
+            let registry = Arc::new(ObjectStoreRegistry::default());
+            let (os, path) = ObjectStore::from_uri_and_params(
+                registry,
+                &fixture.dataset_path,
+                &fixture.os_params(),
+            )
+            .await?;
+            let mut stream = os.read_dir_all(&path, None);
+            let mut paths = BTreeSet::new();
+            while let Some(meta) = stream.try_next().await? {
+                paths.insert(meta.location.to_string());
+            }
+            Ok(paths)
+        }
+
+        /// The uncached run's deletion set on this exact state (its
+        /// explanation), against what the cached run explains and then
+        /// actually removes. Returns the removed paths.
+        async fn assert_cached_deletes_what_uncached_deletes(
+            fixture: &MockDatasetFixture,
+            db: &Dataset,
+            policy: CleanupPolicy,
+            cache: &Arc<ManifestRefCache>,
+        ) -> Result<BTreeSet<String>> {
+            let uncached = db
+                .cleanup(policy.clone())
+                .with_max_candidate_files(usize::MAX)
+                .explain()
+                .await?;
+            assert!(!uncached.candidate_files_truncated);
+            let expected: BTreeSet<String> = uncached
+                .candidate_files
+                .iter()
+                .map(|file| file.path.clone())
+                .collect();
+            let cached = db
+                .cleanup(policy.clone())
+                .with_max_candidate_files(usize::MAX)
+                .with_manifest_ref_cache(cache.clone())
+                .explain()
+                .await?;
+            let cached_set: BTreeSet<String> = cached
+                .candidate_files
+                .iter()
+                .map(|file| file.path.clone())
+                .collect();
+            assert_eq!(cached_set, expected, "cached explain != uncached explain");
+            assert_eq!(cached.stats, uncached.stats);
+
+            let before = list_paths(fixture).await?;
+            let stats = db
+                .cleanup(policy)
+                .with_manifest_ref_cache(cache.clone())
+                .execute()
+                .await?;
+            let after = list_paths(fixture).await?;
+            let removed: BTreeSet<String> = before.difference(&after).cloned().collect();
+            assert_eq!(removed, expected, "cached execute removed != uncached set");
+            assert_eq!(stats, uncached.stats);
+            assert_eq!(stats.failed_deletes, 0);
+            Ok(removed)
+        }
+
+        /// Every version still listed checks out and scans.
+        async fn assert_versions_readable(fixture: &MockDatasetFixture) -> Result<usize> {
+            let db = fixture.open().await?;
+            let versions = db.versions().await?;
+            for version in versions.iter() {
+                let snapshot = db.checkout_version(version.version).await?;
+                snapshot.scan().try_into_batch().await?;
+            }
+            Ok(versions.len())
+        }
+
+        fn vector_data() -> BatchGenerator {
+            BatchGenerator::new()
+                .col(Box::new(
+                    IncrementingInt32::new().named("filter_me".to_owned()),
+                ))
+                .col(Box::new(RandomVector::new().named("indexable".to_owned())))
+        }
+
+        /// Case 1: a second run with no new version GETs no manifest; after
+        /// k commits it GETs exactly the k new ones.
+        #[tokio::test]
+        async fn a_warm_cache_reads_only_manifests_it_has_not_read() -> Result<()> {
+            set_day(0);
+            let fixture = MockDatasetFixture::try_new()?;
+            fixture.create_some_data().await?;
+            for _ in 0..3 {
+                fixture.append_some_data().await?;
+            }
+            let reads = record_manifest_reads(&fixture);
+            let cache = new_cache(usize::MAX);
+            let keep_all = || older_than_hours(24 * 30);
+
+            let cold = cached_execute(&fixture, keep_all(), &cache, &reads).await?;
+            assert_eq!(
+                distinct(&cold).len(),
+                4,
+                "cold run reads every manifest: {cold:?}"
+            );
+
+            let warm = cached_execute(&fixture, keep_all(), &cache, &reads).await?;
+            assert_eq!(warm, Vec::<String>::new(), "warm run, no new version");
+
+            fixture.append_some_data().await?;
+            fixture.append_some_data().await?;
+            let after_two = cached_execute(&fixture, keep_all(), &cache, &reads).await?;
+            assert_eq!(distinct(&after_two).len(), 2, "two commits: {after_two:?}");
+
+            // No cache: every manifest, every run (today's behaviour).
+            let db = fixture.open().await?;
+            take_reads(&reads);
+            db.cleanup(keep_all()).execute().await?;
+            assert_eq!(distinct(&take_reads(&reads)).len(), 6);
+            let stats = cache.stats();
+            assert_eq!(stats.entries, 6);
+            Ok(())
+        }
+
+        /// Case 2: across commits, an index build, deletes, a compaction,
+        /// tag create/delete, a restore, retain changes and an older handle,
+        /// the cached run deletes exactly the uncached set, and every
+        /// retained version stays readable.
+        #[tokio::test]
+        async fn cached_cleanup_deletes_exactly_what_uncached_cleanup_deletes() -> Result<()> {
+            set_day(0);
+            let fixture = MockDatasetFixture::try_new()?;
+            let cache = new_cache(usize::MAX);
+            let mut data = vector_data();
+            let mut removed_all = BTreeSet::new();
+
+            fixture.create_with_data(data.batch(512)).await?; // v1
+            set_day(1);
+            fixture.append_data(data.batch(512)).await?; // v2
+            let db = fixture.open().await?;
+            removed_all.extend(
+                assert_cached_deletes_what_uncached_deletes(
+                    &fixture,
+                    &db,
+                    older_than_hours(24 * 30),
+                    &cache,
+                )
+                .await?,
+            );
+            assert_versions_readable(&fixture).await?;
+
+            set_day(2);
+            fixture.create_some_index().await?; // v3
+            set_day(3);
+            fixture.delete_data("filter_me < 20").await?; // v4: a deletion file
+            let db = fixture.open().await?;
+            // v1 (day 0) and v2 (day 1) leave retention.
+            removed_all.extend(
+                assert_cached_deletes_what_uncached_deletes(
+                    &fixture,
+                    &db,
+                    older_than_hours(36),
+                    &cache,
+                )
+                .await?,
+            );
+            assert_versions_readable(&fixture).await?;
+
+            set_day(4);
+            let mut db = *fixture.open().await?;
+            compact_files(&mut db, CompactionOptions::default(), None).await?; // v5
+            set_day(5);
+            db.tags().create("keep-v4", 4).await?;
+            set_day(6);
+            fixture.append_data(data.batch(256)).await?; // v6
+            let mut restored = fixture.open().await?.checkout_version(4).await?;
+            restored.restore().await?; // v7 = v4's content
+            let db = fixture.open().await?;
+            // Everything but the latest is old; the tag keeps v4.
+            removed_all.extend(
+                assert_cached_deletes_what_uncached_deletes(
+                    &fixture,
+                    &db,
+                    older_than_hours(0),
+                    &cache,
+                )
+                .await?,
+            );
+            assert_versions_readable(&fixture).await?;
+
+            set_day(7);
+            db.tags().delete("keep-v4").await?;
+            fixture.delete_data("filter_me >= 500").await?; // v8
+            let db = fixture.open().await?;
+            // v4 loses its tag; v7/v8 still reference its files.
+            removed_all.extend(
+                assert_cached_deletes_what_uncached_deletes(
+                    &fixture,
+                    &db,
+                    older_than_hours(12),
+                    &cache,
+                )
+                .await?,
+            );
+            assert_versions_readable(&fixture).await?;
+
+            set_day(8);
+            let older_handle = fixture.open().await?; // at v8
+            fixture.append_data(data.batch(128)).await?; // v9, by another writer
+            set_day(9);
+            // From the older handle: v9 is newer than its read version.
+            removed_all.extend(
+                assert_cached_deletes_what_uncached_deletes(
+                    &fixture,
+                    &older_handle,
+                    older_than_hours(0),
+                    &cache,
+                )
+                .await?,
+            );
+            assert_versions_readable(&fixture).await?;
+
+            fixture.overwrite_data(data.batch(64)).await?; // v10
+            set_day(10);
+            let db = fixture.open().await?;
+            removed_all.extend(
+                assert_cached_deletes_what_uncached_deletes(
+                    &fixture,
+                    &db,
+                    older_than_hours(0),
+                    &cache,
+                )
+                .await?,
+            );
+            assert_eq!(assert_versions_readable(&fixture).await?, 1);
+            assert_eq!(fixture.count_rows().await?, 64);
+
+            // The sequence exercised every reference kind.
+            let any = |needle: &str| removed_all.iter().any(|path| path.contains(needle));
+            assert!(any(".manifest"), "{removed_all:?}");
+            assert!(any("/data/"), "{removed_all:?}");
+            assert!(any("/_deletions/"), "{removed_all:?}");
+            assert!(any("/_indices/"), "{removed_all:?}");
+            assert!(any("/_transactions/"), "{removed_all:?}");
+            assert!(cache.stats().hits > 0);
+            Ok(())
+        }
+
+        /// Case 3: a version leaving retention releases only the files no
+        /// retained version still references.
+        #[tokio::test]
+        async fn a_version_leaving_retention_releases_only_its_own_references() -> Result<()> {
+            set_day(0);
+            let fixture = MockDatasetFixture::try_new()?;
+            let cache = new_cache(usize::MAX);
+            fixture.create_some_data().await?; // v1: data A
+            set_day(1);
+            fixture.append_some_data().await?; // v2: A + B
+            set_day(2);
+            fixture.overwrite_some_data().await?; // v3: C
+            let db = fixture.open().await?;
+            let warm = assert_cached_deletes_what_uncached_deletes(
+                &fixture,
+                &db,
+                older_than_hours(24 * 30),
+                &cache,
+            )
+            .await?;
+            assert!(warm.is_empty());
+            assert_eq!(cache.stats().entries, 3);
+
+            // v1 leaves; v2 still references A.
+            set_day(3);
+            let db = fixture.open().await?;
+            let removed = assert_cached_deletes_what_uncached_deletes(
+                &fixture,
+                &db,
+                older_than_hours(24 * 3 - 12),
+                &cache,
+            )
+            .await?;
+            assert!(removed.iter().any(|path| path.ends_with(".manifest")));
+            assert!(
+                !removed.iter().any(|path| path.ends_with(".lance")),
+                "{removed:?}"
+            );
+            assert_eq!(
+                cache.stats().entries,
+                3,
+                "v1 was listed by this run; the next listing drops it"
+            );
+
+            // v2 leaves: A and B go.
+            set_day(4);
+            let db = fixture.open().await?;
+            let removed = assert_cached_deletes_what_uncached_deletes(
+                &fixture,
+                &db,
+                older_than_hours(24 * 2 - 12),
+                &cache,
+            )
+            .await?;
+            let data: Vec<_> = removed
+                .iter()
+                .filter(|path| path.ends_with(".lance"))
+                .collect();
+            assert_eq!(data.len(), 2, "{removed:?}");
+            assert_eq!(cache.stats().entries, 2, "v1 is no longer listed: dropped");
+            assert_eq!(assert_versions_readable(&fixture).await?, 1);
+            Ok(())
+        }
+
+        /// Case 4: a manifest re-created under the same path (here the whole
+        /// dataset, re-created at its URI) is never served from the cache.
+        #[tokio::test]
+        async fn a_recreated_manifest_is_never_served_from_the_cache() -> Result<()> {
+            set_day(0);
+            let fixture = MockDatasetFixture::try_new()?;
+            let cache = new_cache(usize::MAX);
+            fixture.create_some_data().await?;
+            fixture.append_some_data().await?;
+            fixture.append_some_data().await?;
+            let reads = record_manifest_reads(&fixture);
+            let warm = cached_execute(&fixture, older_than_hours(24 * 30), &cache, &reads).await?;
+            assert_eq!(distinct(&warm).len(), 3);
+            assert_eq!(cache.stats().entries, 3);
+
+            std::fs::remove_dir_all(std::path::Path::new(fixture.tmpdir.as_str()).join("my_db"))
+                .map_err(|error| Error::internal(error.to_string()))?;
+            set_hours(1);
+            fixture.create_some_data().await?;
+            set_hours(2);
+            fixture.append_some_data().await?;
+            set_hours(3);
+            fixture.overwrite_some_data().await?;
+
+            let again = cached_execute(&fixture, older_than_hours(24 * 30), &cache, &reads).await?;
+            assert_eq!(
+                distinct(&again).len(),
+                3,
+                "every re-created manifest is read: {again:?}"
+            );
+
+            // delete_unverified makes a stale entry visible: it would mark
+            // the new files unreferenced.
+            set_day(1);
+            let db = fixture.open().await?;
+            let policy = CleanupPolicyBuilder::default()
+                .before_timestamp(utc_now() - TimeDelta::hours(1))
+                .delete_unverified(true)
+                .build();
+            assert_cached_deletes_what_uncached_deletes(&fixture, &db, policy, &cache).await?;
+            assert_eq!(assert_versions_readable(&fixture).await?, 1);
+            assert_eq!(fixture.count_rows().await?, 512);
+            Ok(())
+        }
+
+        /// Case 4 (key): a listing that cannot tell a file from its rewrite
+        /// (no size, or neither an e_tag nor a record identity) is not cached.
+        #[test]
+        fn a_listing_without_a_generation_token_is_not_cacheable() {
+            let location =
+                |size: Option<u64>, e_tag: Option<&str>, identity: Option<&str>| ManifestLocation {
+                    version: 3,
+                    path: Path::from("db/_versions/3.manifest"),
+                    size,
+                    naming_scheme: lance_table::io::commit::ManifestNamingScheme::V1,
+                    e_tag: e_tag.map(str::to_string),
+                    identity: identity.map(str::to_string),
+                };
+            assert!(ManifestRefKey::of(&location(Some(10), None, None)).is_none());
+            assert!(ManifestRefKey::of(&location(None, Some("e1"), None)).is_none());
+            let by_etag = ManifestRefKey::of(&location(Some(10), Some("e1"), None));
+            assert!(by_etag.is_some());
+            assert!(ManifestRefKey::of(&location(Some(10), None, Some("id"))).is_some());
+            assert_ne!(
+                by_etag,
+                ManifestRefKey::of(&location(Some(10), Some("e2"), None))
+            );
+            assert_ne!(
+                by_etag,
+                ManifestRefKey::of(&location(Some(11), Some("e1"), None))
+            );
+        }
+
+        /// Case 5: a cache too small for every manifest reads the ones it
+        /// could not hold, every run, and still deletes exactly the uncached
+        /// set; a zero cache reads like no cache.
+        #[tokio::test]
+        async fn an_overflowing_cache_reads_what_it_could_not_hold() -> Result<()> {
+            set_day(0);
+            let fixture = MockDatasetFixture::try_new()?;
+            fixture.create_some_data().await?;
+            for day in 1..4 {
+                set_day(day);
+                fixture.append_some_data().await?;
+            }
+            let reads = record_manifest_reads(&fixture);
+            let keep_all = || older_than_hours(24 * 30);
+
+            let zero = new_cache(0);
+            for _ in 0..2 {
+                let read = cached_execute(&fixture, keep_all(), &zero, &reads).await?;
+                assert_eq!(distinct(&read).len(), 4);
+            }
+            assert_eq!(zero.stats().entries, 0);
+
+            let full = new_cache(usize::MAX);
+            cached_execute(&fixture, keep_all(), &full, &reads).await?;
+            let small = new_cache(full.stats().total_refs - 1);
+            let cold = cached_execute(&fixture, keep_all(), &small, &reads).await?;
+            assert_eq!(distinct(&cold).len(), 4);
+            let held = small.stats().entries;
+            assert!((1..4).contains(&held), "held {held}");
+            assert!(small.stats().total_refs < full.stats().total_refs);
+            let warm = cached_execute(&fixture, keep_all(), &small, &reads).await?;
+            assert_eq!(distinct(&warm).len(), 4 - held);
+
+            set_day(4);
+            let db = fixture.open().await?;
+            let removed = assert_cached_deletes_what_uncached_deletes(
+                &fixture,
+                &db,
+                older_than_hours(36),
+                &small,
+            )
+            .await?;
+            assert!(!removed.is_empty());
+            assert_versions_readable(&fixture).await?;
+            Ok(())
+        }
+
+        /// Case 6: a version committed after the cleaning handle was opened
+        /// (a concurrent writer) stays in the working set, cached or not.
+        #[tokio::test]
+        async fn a_version_committed_after_the_handle_stays_in_the_working_set() -> Result<()> {
+            set_day(0);
+            let fixture = MockDatasetFixture::try_new()?;
+            let cache = new_cache(usize::MAX);
+            fixture.create_some_data().await?; // v1
+            set_day(1);
+            fixture.append_some_data().await?; // v2
+            let handle = fixture.open().await?;
+            assert_cached_deletes_what_uncached_deletes(
+                &fixture,
+                &handle,
+                older_than_hours(24 * 30),
+                &cache,
+            )
+            .await?;
+
+            set_day(2);
+            fixture.append_some_data().await?; // v3, after the handle
+            let v3_files: BTreeSet<String> = list_paths(&fixture).await?;
+            set_day(3);
+            let removed = assert_cached_deletes_what_uncached_deletes(
+                &fixture,
+                &handle,
+                older_than_hours(0),
+                &cache,
+            )
+            .await?;
+            // Only v1 is removed: v2 is the handle's version, v3 is newer.
+            let left = list_paths(&fixture).await?;
+            assert_eq!(
+                v3_files.difference(&left).cloned().collect::<BTreeSet<_>>(),
+                removed
+            );
+            assert_eq!(assert_versions_readable(&fixture).await?, 2);
+            assert_eq!(fixture.count_rows().await?, 3 * 512);
+            Ok(())
         }
     }
 }
